@@ -1,0 +1,17 @@
+services:
+  backend:
+    user: "1000:1000"
+    environment:
+      - HOME=/app
+      - USER=appuser
+      - LOGNAME=appuser
+      - TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor
+      - YOLO_CONFIG_DIR=/tmp/Ultralytics
+      - JOB_RETENTION_SECONDS=2592000
+
+  frontend:
+    environment:
+      - VITE_CLIPPING_ONLY=1
+
+  renderer:
+    profiles: ["render"]
