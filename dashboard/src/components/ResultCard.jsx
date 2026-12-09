@@ -256,6 +256,42 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
     const [postResult, setPostResult] = useState(null);
     const [copied, setCopied] = useState(null);
 
+    const postDraftKey = jobId ? `os_post_draft_${jobId}_${index}` : null;
+    const postDraftHydratedRef = useRef(false);
+
+    const readPostDraft = () => {
+        if (!postDraftKey) return null;
+        try {
+            const raw = localStorage.getItem(postDraftKey);
+            if (!raw) return null;
+            const parsed = JSON.parse(raw);
+            if (!parsed || !parsed.open || (Date.now() - (parsed.updatedAt || 0) > 86400000)) {
+                localStorage.removeItem(postDraftKey);
+                return null;
+            }
+            return parsed;
+        } catch {
+            return null;
+        }
+    };
+
+    const clearPostDraft = () => {
+        if (!postDraftKey) return;
+        try { localStorage.removeItem(postDraftKey); } catch { /* ignore */ }
+    };
+
+    const closePostModal = () => {
+        postDraftHydratedRef.current = false;
+        setShowModal(false);
+        clearPostDraft();
+    };
+
+    // Reopen the Post modal automatically if the mobile tab reloaded mid-edit
+    useEffect(() => {
+        if (readPostDraft()) setShowModal(true);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [postDraftKey]);
+
     const handleCopy = async (field, text) => {
         try {
             await navigator.clipboard.writeText(text || '');
@@ -363,14 +399,30 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
         : PLATFORM_OPTIONS;
 
     const handleConnectAccounts = () => {
-        setShowModal(false);
+        closePostModal();
         if (onConnectSocials) onConnectSocials();
         else window.open('https://app.upload-post.com', '_blank', 'noopener');
     };
 
-    // Initialize/Reset form when modal opens
+    // Initialize/Reset form when modal opens (or restore saved draft if reloading)
     useEffect(() => {
         if (showModal) {
+            const draft = readPostDraft();
+            if (draft) {
+                setPostTitle(draft.postTitle ?? (clip.video_title_for_youtube_short || "Viral Short"));
+                setPostDescription(draft.postDescription ?? (clip.video_description_for_instagram || clip.video_description_for_tiktok || ""));
+                setYtTags(draft.ytTags ?? "");
+                setYtMadeForKids(draft.ytMadeForKids ?? null);
+                setYtPublicStatsViewable(draft.ytPublicStatsViewable ?? true);
+                setYtVideoFilename(draft.ytVideoFilename ?? "");
+                setIsScheduling(!!draft.isScheduling);
+                setScheduleDate(draft.scheduleDate ?? "");
+                setPostResult(null);
+                if (draft.postProvider) setPostProvider(draft.postProvider);
+                if (draft.platforms && typeof draft.platforms === 'object') setPlatforms(draft.platforms);
+                postDraftHydratedRef.current = true;
+                return;
+            }
             const defaultTitle = clip.video_title_for_youtube_short || "Viral Short";
             setPostTitle(defaultTitle);
             setPostDescription(clip.video_description_for_instagram || clip.video_description_for_tiktok || "");
@@ -399,11 +451,41 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             if (knownConnections) {
                 setPlatforms(flagsFromList(connectedPlatforms));
             }
+            postDraftHydratedRef.current = true;
+        } else {
+            postDraftHydratedRef.current = false;
         }
         // Reset only when the modal opens for a clip; connection changes while
         // it is open must not wipe the user's selection.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [showModal, clip]);
+
+    // Persist in-progress form edits while modal is open so mobile tab discards never lose typed text
+    useEffect(() => {
+        if (!showModal || !postDraftKey || !postDraftHydratedRef.current) return;
+        try {
+            localStorage.setItem(postDraftKey, JSON.stringify({
+                open: true,
+                postProvider,
+                postTitle,
+                postDescription,
+                ytTags,
+                ytMadeForKids,
+                ytPublicStatsViewable,
+                ytVideoFilename,
+                platforms,
+                isScheduling,
+                scheduleDate,
+                updatedAt: Date.now(),
+            }));
+        } catch {
+            // ignore storage errors
+        }
+    }, [
+        showModal, postDraftKey, postProvider, postTitle, postDescription,
+        ytTags, ytMadeForKids, ytPublicStatsViewable, ytVideoFilename,
+        platforms, isScheduling, scheduleDate,
+    ]);
 
     useEffect(() => {
         return () => {
@@ -859,6 +941,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                     throw new Error(detail);
                 }
                 const data = await res.json();
+                clearPostDraft();
                 setPostResult({
                     success: true,
                     msg: data.thumbnail_uploaded
@@ -936,9 +1019,10 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 ? ` ${sent.free_posts_left} free post${sent.free_posts_left === 1 ? '' : 's'} left; posting is part of the paid plans.`
                 : '';
             if (isScheduling || !sent?.request_id) {
+                clearPostDraft();
                 setPostResult({ success: true, msg: (isScheduling ? "Scheduled successfully!" : "Sent for publishing.") + freeLeft });
                 setTimeout(() => {
-                    setShowModal(false);
+                    closePostModal();
                     setPostResult(null);
                 }, 3000);
                 return;
@@ -951,16 +1035,17 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
                 setPostResult({ success: false, msg: `Failed on ${outcome.failed.join('; ')}` });
                 track('SocialPostFailed', { props: { platforms: selectedPlatforms.join(',') } });
             } else {
+                clearPostDraft();
                 setPostResult({ success: true, msg: (outcome.done ? "Posted successfully!" : "Still publishing: check your accounts in a few minutes.") + freeLeft });
                 setTimeout(() => {
-                    setShowModal(false);
+                    closePostModal();
                     setPostResult(null);
                 }, 3000);
             }
 
         } catch (e) {
             if (e instanceof QuotaError) {
-                setShowModal(false);
+                closePostModal();
                 openQuotaWall(e, 'social_post');
                 return;
             }
@@ -1325,7 +1410,7 @@ export default function ResultCard({ clip, index, jobId, durable, uploadPostKey,
             {/* Post Modal */}
             <Modal
                 isOpen={showModal}
-                onClose={() => setShowModal(false)}
+                onClose={closePostModal}
                 eyebrow="PUBLISH"
                 title="post clip"
                 size="md"

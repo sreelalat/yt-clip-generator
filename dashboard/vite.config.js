@@ -8,6 +8,25 @@ import seo from './vite-plugin-seo'
 const backend = process.env.VITE_PROXY_TARGET || 'http://backend:8000'
 const renderer = process.env.VITE_RENDER_TARGET || 'http://renderer:3100'
 
+// Comma-separated hostnames allowed to reach the Vite dev server (e.g. a
+// Cloudflare Tunnel domain). Set VITE_ALLOWED_HOSTS=* to allow any host.
+const extraHosts = (process.env.VITE_ALLOWED_HOSTS || '')
+  .split(',')
+  .map((h) => h.trim())
+  .filter(Boolean)
+const allowedHosts = extraHosts.includes('*') || extraHosts.includes('all')
+  ? true
+  : ['openshorts.app', 'www.openshorts.app', 'clips.clipupster.dpdns.org', ...extraHosts]
+
+const proxyConfig = {
+  '/api': { target: backend, changeOrigin: true },
+  '/videos': { target: backend, changeOrigin: true },
+  '/thumbnails': { target: backend, changeOrigin: true },
+  '/gallery': { target: backend, changeOrigin: true },
+  '/video': { target: backend, changeOrigin: true },
+  '/render': { target: renderer, changeOrigin: true },
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
   // seo() runs on build only. It injects the crawler-visible homepage content
@@ -30,17 +49,12 @@ export default defineConfig({
     },
   },
   server: {
-    allowedHosts: [
-      'openshorts.app',
-      'www.openshorts.app'
-    ],
-    proxy: {
-      '/api': { target: backend, changeOrigin: true },
-      '/videos': { target: backend, changeOrigin: true },
-      '/thumbnails': { target: backend, changeOrigin: true },
-      '/gallery': { target: backend, changeOrigin: true },
-      '/video': { target: backend, changeOrigin: true },
-      '/render': { target: renderer, changeOrigin: true },
-    }
-  }
+    allowedHosts,
+    hmr: process.env.VITE_HMR === '0' ? false : undefined,
+    proxy: proxyConfig,
+  },
+  preview: {
+    allowedHosts,
+    proxy: proxyConfig,
+  },
 })

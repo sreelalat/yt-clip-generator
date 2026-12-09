@@ -12,6 +12,24 @@ services:
   frontend:
     environment:
       - VITE_CLIPPING_ONLY=1
+      - VITE_ALLOWED_HOSTS=${VITE_ALLOWED_HOSTS:-}
+      - VITE_HMR=${VITE_HMR:-1}
+    command: >
+      sh -c 'if [ "$VITE_HMR" = "0" ]; then
+        npm run build && npm run preview -- --host --port 5173;
+      else
+        npm run dev -- --host;
+      fi'
 
   renderer:
     profiles: ["render"]
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: openshorts-cloudflared
+    profiles: ["tunnel"]
+    network_mode: host
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:?CLOUDFLARE_TUNNEL_TOKEN must be set}
+    restart: unless-stopped
+    depends_on:
+      - frontend

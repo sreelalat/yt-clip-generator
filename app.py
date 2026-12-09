@@ -40,6 +40,7 @@ import remote_worker
 import source_cache
 import yt_account
 import youtube_publish
+import cf_access
 import api_role as _api_role
 from jsonfile import write_json_atomic
 import fdlimit
@@ -600,7 +601,7 @@ async def reserve_process_minutes(request, url, input_path, job_id, max_minutes=
     on the operator's key for free. Only skip metering when billing is off.
     """
     if not BILLING_ENABLED:
-        return None, 2, None, None, None
+        return await _owner_id(request), 2, None, None, None
     user = await _user_from_request(request)
     if not managed_keys.has_active_entitlement(user):
         return None, 2, None, None, None  # shouldn't happen (resolve_gemini would have 402'd)
@@ -920,26 +921,31 @@ async def require_managed_entitlement(request):
 
 
 async def _owner_id(request):
-    """The authenticated cloud user's id to stamp on a new job/session, or None
-    for self-host / BYOK / anonymous (BILLING off → nothing to scope)."""
+    """The authenticated cloud user's id (or Cloudflare Access owner key in
+    self-host mode) to stamp on a new job/session, or None for anonymous."""
     if not BILLING_ENABLED:
-        return None
+        return cf_access.owner_key(request)
     user = await _user_from_request(request)
     return user.id if user else None
 
 
 async def _assert_job_owner(request, record):
-    """Cloud multi-tenant guard: reject unless the caller owns this in-memory
+    """Multi-tenant guard: reject unless the caller owns this in-memory
     job/session record.
 
-    No-op for self-host (BILLING off) and for records with no owner stamped
-    (BYOK / self-host jobs never set ``user_id``). Returns 404 rather than 403 so
-    a non-owner can't even confirm the id exists. UUID ids already make these
-    stores hard to enumerate; this closes the gap for a shared/leaked id.
+    No-op for single-user self-host (BILLING off and Cloudflare Access off) and
+    for unowned records when Cloudflare Access is off. Returns 404 rather than
+    403 so a non-owner can't even confirm the id exists.
     """
-    if not BILLING_ENABLED:
-        return
     owner = record.get("user_id") if isinstance(record, dict) else None
+    if not BILLING_ENABLED:
+        if owner is None:
+            if cf_access.enabled() and cf_access.owner_key(request) is not None:
+                raise HTTPException(status_code=404, detail="Not found")
+            return
+        if cf_access.owner_key(request) != str(owner):
+            raise HTTPException(status_code=404, detail="Not found")
+        return
     if owner is None:
         return
     # Compare as strings: live jobs store a uuid.UUID, but jobs recovered from
@@ -4647,6 +4653,23 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
+@app.middleware("http")
+async def _cf_access_guard(request: Request, call_next):
+    if not BILLING_ENABLED and cf_access.required():
+        path = request.url.path
+        if (
+            request.method != "OPTIONS"
+            and path not in ("/health", "/api/config")
+            and path.startswith(("/api/", "/videos/", "/thumbnails/"))
+            and cf_access.resolve_user(request) is None
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Cloudflare Access authentication required"},
+            )
+    return await call_next(request)
+
+
 class _QuietAccessLog(__import__("logging").Filter):
     """Drop the access-log line of a successful status poll, config read or
     remote-worker call: they are most of the traffic, and every line is a
@@ -4763,6 +4786,13 @@ async def _assert_disk_job_owner(request, job_id: str) -> None:
     finished on the other container during a deploy, or memory was swept):
     resolve the owner from ``.owner`` / the Project row, like /videos does."""
     if not BILLING_ENABLED:
+        owner = _read_owner_marker(os.path.join(OUTPUT_DIR, job_id))
+        if owner is None:
+            if cf_access.enabled() and cf_access.owner_key(request) is not None:
+                raise HTTPException(status_code=404, detail="Not found")
+            return
+        if cf_access.owner_key(request) != owner:
+            raise HTTPException(status_code=404, detail="Not found")
         return
     owner = await _media_owner("videos", job_id)
     if owner is None:
@@ -4866,16 +4896,25 @@ def _media_denied():
 async def _authorize_media(kind: str, path: str, scope) -> Optional[str]:
     """``authorize`` hook of the /videos and /thumbnails mounts. Returns what
     let the caller in (``_media_redirect`` only acts for the owner)."""
+    cleaned = path.replace("\\", "/").strip("/")
+    segment = cleaned.split("/", 1)[0]
+    if not BILLING_ENABLED and cf_access.enabled():
+        owner = await _media_owner(kind, segment)
+        caller = cf_access.owner_key(Request(scope))
+        if owner is not None:
+            if caller != owner:
+                raise HTTPException(status_code=403, detail="Access denied")
+            return "owner"
+        if caller is not None:
+            raise HTTPException(status_code=403, detail="Access denied")
     secret = _media_secret()
     if not secret:
         return None
     request = Request(scope)
     params = request.query_params
-    cleaned = path.replace("\\", "/").strip("/")
     sig = params.get("sig")
     signed = bool(sig and media_auth.verify_path_signature(
         f"{kind}/{cleaned}", params.get("exp"), sig, secret))
-    segment = cleaned.split("/", 1)[0]
     tokens = [t for t in (params.get("mt"), request.cookies.get(media_auth.MEDIA_COOKIE_NAME)) if t]
     if signed and not tokens:
         return "signature"
@@ -6215,7 +6254,8 @@ async def put_upload(upload_id: str, request: Request):
 async def delete_upload(upload_id: str, request: Request):
     """Drop a slot and its file before it expires (owner only in cloud mode)."""
     slot = pending_uploads.get(upload_id)
-    if not slot or (BILLING_ENABLED and slot.get("user_id") != await _owner_id(request)):
+    if not slot or ((BILLING_ENABLED or cf_access.enabled() or slot.get("user_id") is not None)
+                    and slot.get("user_id") != await _owner_id(request)):
         raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
     pending_uploads.pop(upload_id, None)
     try:
@@ -6244,7 +6284,8 @@ def _sweep_pending_uploads(now=None):
 def _take_pending_upload(upload_id, user_id):
     """The completed upload for this caller, or an HTTPException."""
     slot = pending_uploads.get(upload_id)
-    if not slot or (BILLING_ENABLED and slot.get("user_id") != user_id):
+    if not slot or ((BILLING_ENABLED or cf_access.enabled() or slot.get("user_id") is not None)
+                    and slot.get("user_id") != user_id):
         raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
     if not slot.get("complete") or not os.path.exists(slot["path"]):
         raise HTTPException(status_code=409, detail="Upload not received yet: PUT the video to upload_url first")
@@ -7324,7 +7365,7 @@ _restore_locks: Dict[str, asyncio.Lock] = {}
 _JOB_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 
-def _local_library_entries():
+def _local_library_entries(owner_key: Optional[str] = None):
     """Scan OUTPUT_DIR for completed self-hosted jobs and return ``(projects, videos)``."""
     try:
         entries = os.listdir(OUTPUT_DIR)
@@ -7339,6 +7380,8 @@ def _local_library_entries():
             continue
         job_path = os.path.join(OUTPUT_DIR, job_id)
         if not os.path.isdir(job_path):
+            continue
+        if owner_key is not None and _read_owner_marker(job_path) != owner_key:
             continue
         if os.path.isfile(os.path.join(job_path, _RESUME_FILE)):
             continue
@@ -7408,7 +7451,7 @@ def _local_library_entries():
     return projects, videos
 
 
-def _local_retryable_entries():
+def _local_retryable_entries(owner_key: Optional[str] = None):
     """Return failed/incomplete local jobs that retain a transcript checkpoint and source."""
     try:
         entries = os.listdir(OUTPUT_DIR)
@@ -7420,6 +7463,8 @@ def _local_retryable_entries():
             continue
         job_path = os.path.join(OUTPUT_DIR, job_id)
         if not os.path.isdir(job_path):
+            continue
+        if owner_key is not None and _read_owner_marker(job_path) != owner_key:
             continue
         if os.path.isfile(os.path.join(job_path, _RESUME_FILE)):
             continue
@@ -7451,12 +7496,18 @@ def _local_retryable_entries():
     return out
 
 
-def _local_active_entries():
+def _local_active_entries(owner_key: Optional[str] = None):
     """Return currently queued or processing self-hosted jobs."""
     out = []
     for job_id, job in list(jobs.items()):
         if not _JOB_ID_RE.match(job_id):
             continue
+        if owner_key is not None:
+            job_owner = job.get('user_id')
+            if job_owner is None:
+                job_owner = _read_owner_marker(job.get('output_dir') or os.path.join(OUTPUT_DIR, job_id))
+            if str(job_owner or "") != owner_key:
+                continue
         presented = _presented_status(job_id, job)
         if presented not in ('queued', 'processing'):
             continue
@@ -7496,15 +7547,17 @@ def _local_active_entries():
 
 if not BILLING_ENABLED:
     @app.get("/api/history")
-    async def local_history():
-        _, videos = await asyncio.to_thread(_local_library_entries)
+    async def local_history(request: Request):
+        owner_key = cf_access.owner_key(request)
+        _, videos = await asyncio.to_thread(_local_library_entries, owner_key)
         return {"videos": videos}
 
     @app.get("/api/projects")
-    async def local_projects():
-        projects, _ = await asyncio.to_thread(_local_library_entries)
-        retryable = await asyncio.to_thread(_local_retryable_entries)
-        active = await asyncio.to_thread(_local_active_entries)
+    async def local_projects(request: Request):
+        owner_key = cf_access.owner_key(request)
+        projects, _ = await asyncio.to_thread(_local_library_entries, owner_key)
+        retryable = await asyncio.to_thread(_local_retryable_entries, owner_key)
+        active = await asyncio.to_thread(_local_active_entries, owner_key)
         return {"projects": projects, "retryable": retryable, "active": active}
 
 
@@ -7525,6 +7578,10 @@ async def retry_failed_job(job_id: str, request: Request):
         raise gemini_missing_error()
 
     job = jobs.get(job_id)
+    if job is not None:
+        await _assert_job_owner(request, job)
+    else:
+        await _assert_disk_job_owner(request, job_id)
     if job and job.get('status') in ('queued', 'processing'):
         raise HTTPException(status_code=409, detail="Job is already running or queued")
 
@@ -7557,13 +7614,14 @@ async def retry_failed_job(job_id: str, request: Request):
         "🔁 Manual retry queued."
     )
     if job is None:
+        owner_marker = _read_owner_marker(job_dir) or cf_access.owner_key(request)
         jobs[job_id] = {
             'status': 'queued',
             'logs': _TimedLog([msg]),
             'cmd': cmd,
             'env': env,
             'output_dir': job_dir,
-            'user_id': None,
+            'user_id': owner_marker,
             'reservation_id': None,
             'watermark': env.get("WATERMARK") == "1",
             'partial': None,
@@ -7581,7 +7639,7 @@ async def retry_failed_job(job_id: str, request: Request):
         job['auto_retries'] = 0
         job['logs'].append(msg)
 
-    _write_resume_manifest(job_id, cmd, 1, None, None, watermark=jobs[job_id]['watermark'])
+    _write_resume_manifest(job_id, cmd, 1, jobs[job_id].get('user_id'), None, watermark=jobs[job_id]['watermark'])
     _enqueue_job(job_id, 1)
     return {
         "job_id": job_id,
@@ -7601,7 +7659,7 @@ def _delete_local_job_files(job_id: str, job_dir: str) -> None:
 
 
 @app.delete("/api/jobs/{job_id}")
-async def delete_local_job(job_id: str):
+async def delete_local_job(job_id: str, request: Request):
     """Delete a self-hosted job directory (used to clean up failed or old projects)."""
     if BILLING_ENABLED:
         raise HTTPException(status_code=404, detail="Not available in cloud mode")
@@ -7609,6 +7667,10 @@ async def delete_local_job(job_id: str):
         raise HTTPException(status_code=400, detail="Invalid job id")
     job_dir = os.path.join(OUTPUT_DIR, job_id)
     job = jobs.get(job_id)
+    if job is not None:
+        await _assert_job_owner(request, job)
+    elif os.path.isdir(job_dir):
+        await _assert_disk_job_owner(request, job_id)
     if (job and job.get('status') in ('queued', 'processing')) or _job_is_active(job_id):
         raise HTTPException(status_code=409, detail="Cannot delete an active or queued job")
     if not os.path.isdir(job_dir) and job is None:
@@ -7628,6 +7690,7 @@ async def restore_project(job_id: str, request: Request):
         job = jobs.get(job_id)
         if not job or not isinstance(job.get('result'), dict):
             raise HTTPException(status_code=404, detail="Project not found")
+        await _assert_job_owner(request, job)
         metas = glob.glob(os.path.join(OUTPUT_DIR, job_id, "*_metadata.json"))
         title = os.path.basename(metas[0]).replace('_metadata.json', '').replace('_', ' ').strip() if metas else 'Project'
         return {
@@ -10519,20 +10582,44 @@ def _youtube_redirect_uri(request: Request) -> str:
     public_api = os.environ.get("PUBLIC_API_URL", "").strip().rstrip("/")
     if public_api:
         return f"{public_api}/api/youtube/auth/callback"
+    fwd_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if fwd_host and fwd_proto in ("http", "https"):
+        candidate = f"{fwd_proto}://{fwd_host}".rstrip("/")
+        if candidate.startswith(("http://localhost:", "http://127.0.0.1:", "https://")):
+            return f"{candidate}/api/youtube/auth/callback"
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        from urllib.parse import urlparse
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            ref_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+            if ref_origin.startswith(("http://localhost:", "http://127.0.0.1:", "https://")):
+                return f"{ref_origin}/api/youtube/auth/callback"
     return f"{str(request.base_url).rstrip('/')}/api/youtube/auth/callback"
 
 
 @app.get("/api/youtube/status")
-async def youtube_direct_status():
+async def youtube_direct_status(request: Request):
     _require_selfhost_youtube()
-    return await asyncio.to_thread(youtube_publish.status)
+    cf_user = cf_access.resolve_user(request)
+    user_key = cf_user.owner_key if cf_user else None
+    st = await asyncio.to_thread(youtube_publish.status, user_key=user_key)
+    st["cf_email"] = cf_user.email if cf_user else ""
+    return st
 
 
 @app.post("/api/youtube/config")
-async def youtube_direct_config(req: YouTubeConfigRequest):
+async def youtube_direct_config(req: YouTubeConfigRequest, request: Request):
     _require_selfhost_youtube()
+    cf_user = cf_access.resolve_user(request)
+    user_key = cf_user.owner_key if cf_user else None
     try:
-        return await asyncio.to_thread(youtube_publish.save_client_config, req.client_id, req.client_secret)
+        st = await asyncio.to_thread(
+            youtube_publish.save_client_config, req.client_id, req.client_secret, user_key=user_key
+        )
+        st["cf_email"] = cf_user.email if cf_user else ""
+        return st
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -10540,9 +10627,10 @@ async def youtube_direct_config(req: YouTubeConfigRequest):
 @app.get("/api/youtube/auth/start")
 async def youtube_direct_auth_start(request: Request):
     _require_selfhost_youtube()
+    user_key = cf_access.owner_key(request)
     redirect_uri = _youtube_redirect_uri(request)
     try:
-        return await asyncio.to_thread(youtube_publish.start_auth, redirect_uri)
+        return await asyncio.to_thread(youtube_publish.start_auth, redirect_uri, user_key=user_key)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -10556,6 +10644,7 @@ async def youtube_direct_auth_callback(
 ):
     _require_selfhost_youtube()
     import html as _html
+    user_key = cf_access.owner_key(request)
     if error:
         msg = _html.escape(f"Google authorization failed: {error}")
         ok = False
@@ -10567,7 +10656,11 @@ async def youtube_direct_auth_callback(
     else:
         try:
             st = await asyncio.to_thread(
-                youtube_publish.exchange_code, code, state, _youtube_redirect_uri(request)
+                youtube_publish.exchange_code,
+                code,
+                state,
+                _youtube_redirect_uri(request),
+                user_key=user_key,
             )
             ok = True
             channel = str(st.get("channel_title") or "YouTube Channel")
@@ -10591,9 +10684,13 @@ setTimeout(function() {{ window.close(); }}, 1200);
 
 
 @app.post("/api/youtube/disconnect")
-async def youtube_direct_disconnect():
+async def youtube_direct_disconnect(request: Request):
     _require_selfhost_youtube()
-    return await asyncio.to_thread(youtube_publish.disconnect)
+    cf_user = cf_access.resolve_user(request)
+    user_key = cf_user.owner_key if cf_user else None
+    st = await asyncio.to_thread(youtube_publish.disconnect, user_key=user_key)
+    st["cf_email"] = cf_user.email if cf_user else ""
+    return st
 
 
 def _parse_optional_bool(raw: Any, default: Optional[bool] = None) -> Optional[bool]:
@@ -10695,6 +10792,7 @@ async def youtube_direct_post(request: Request):
         clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or ''
     )
 
+    user_key = cf_access.owner_key(request)
     try:
         return await asyncio.to_thread(
             youtube_publish.upload_video,
@@ -10708,6 +10806,7 @@ async def youtube_direct_post(request: Request):
             video_filename,
             thumbnail_bytes,
             thumbnail_mime,
+            user_key=user_key,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

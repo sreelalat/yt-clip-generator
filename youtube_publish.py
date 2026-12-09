@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -34,15 +35,29 @@ SCOPES = (
 
 _LOCK = threading.Lock()
 _CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB per YouTube resumable upload spec)
+_USER_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
-def _store_path() -> str:
+def _normalize_user_key(user_key: Optional[str]) -> Optional[str]:
+    if user_key is None:
+        return None
+    cleaned = str(user_key).strip()
+    if not cleaned:
+        return None
+    if not _USER_KEY_RE.match(cleaned):
+        raise ValueError("Invalid user key")
+    return cleaned
+
+
+def _store_path(user_key: Optional[str] = None) -> str:
     output_dir = os.environ.get("OUTPUT_DIR") or "output"
-    return os.path.join(output_dir, ".youtube_direct.json")
+    key = _normalize_user_key(user_key)
+    filename = f".youtube_direct_{key}.json" if key else ".youtube_direct.json"
+    return os.path.join(output_dir, filename)
 
 
-def _read_store() -> Dict[str, Any]:
-    path = _store_path()
+def _read_store(user_key: Optional[str] = None) -> Dict[str, Any]:
+    path = _store_path(user_key)
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -51,8 +66,8 @@ def _read_store() -> Dict[str, Any]:
         return {}
 
 
-def _write_store(data: Dict[str, Any]) -> None:
-    path = _store_path()
+def _write_store(data: Dict[str, Any], user_key: Optional[str] = None) -> None:
+    path = _store_path(user_key)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -71,27 +86,32 @@ def _client_creds(store: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
     return cid, csec
 
 
-def save_client_config(client_id: str, client_secret: str) -> Dict[str, Any]:
+def save_client_config(client_id: str, client_secret: str, user_key: Optional[str] = None) -> Dict[str, Any]:
     cid = (client_id or "").strip()
     csec = (client_secret or "").strip()
     if not cid or not csec:
         raise ValueError("Both Client ID and Client Secret are required")
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         data["client_id"] = cid
         data["client_secret"] = csec
-        _write_store(data)
-    return status()
+        _write_store(data, user_key)
+    return status(user_key=user_key)
 
 
-def status() -> Dict[str, Any]:
+def status(user_key: Optional[str] = None) -> Dict[str, Any]:
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
     cid, csec = _client_creds(data)
+    env_configured = bool(
+        (os.environ.get("YOUTUBE_CLIENT_ID") or "").strip()
+        and (os.environ.get("YOUTUBE_CLIENT_SECRET") or "").strip()
+    )
     tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else {}
     connected = bool(tokens.get("refresh_token") or tokens.get("access_token"))
     return {
         "configured": bool(cid and csec),
+        "env_configured": env_configured,
         "client_id": cid,
         "has_client_secret": bool(csec),
         "connected": connected,
@@ -100,9 +120,9 @@ def status() -> Dict[str, Any]:
     }
 
 
-def start_auth(redirect_uri: str) -> Dict[str, str]:
+def start_auth(redirect_uri: str, user_key: Optional[str] = None) -> Dict[str, str]:
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         cid, csec = _client_creds(data)
         if not cid or not csec:
             raise ValueError("Save your Google OAuth Client ID and Client Secret first")
@@ -110,7 +130,7 @@ def start_auth(redirect_uri: str) -> Dict[str, str]:
         data["pending_state"] = state
         data["pending_redirect_uri"] = redirect_uri
         data["pending_created"] = time.time()
-        _write_store(data)
+        _write_store(data, user_key)
 
     params = {
         "client_id": cid,
@@ -125,9 +145,14 @@ def start_auth(redirect_uri: str) -> Dict[str, str]:
     return {"auth_url": f"{GOOGLE_AUTH_URL}?{urlencode(params)}", "redirect_uri": redirect_uri}
 
 
-def exchange_code(code: str, state: str, fallback_redirect_uri: str = "") -> Dict[str, Any]:
+def exchange_code(
+    code: str,
+    state: str,
+    fallback_redirect_uri: str = "",
+    user_key: Optional[str] = None,
+) -> Dict[str, Any]:
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         expected = data.get("pending_state") or ""
         created = float(data.get("pending_created") or 0)
         redirect_uri = data.get("pending_redirect_uri") or fallback_redirect_uri
@@ -160,7 +185,7 @@ def exchange_code(code: str, state: str, fallback_redirect_uri: str = "") -> Dic
         channel_id, channel_title = _fetch_channel_info(client, access_token)
 
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         old_refresh = (data.get("tokens") or {}).get("refresh_token") if isinstance(data.get("tokens"), dict) else None
         data["tokens"] = {
             "access_token": access_token,
@@ -172,9 +197,9 @@ def exchange_code(code: str, state: str, fallback_redirect_uri: str = "") -> Dic
         data.pop("pending_state", None)
         data.pop("pending_redirect_uri", None)
         data.pop("pending_created", None)
-        _write_store(data)
+        _write_store(data, user_key)
 
-    return status()
+    return status(user_key=user_key)
 
 
 def _fetch_channel_info(client: httpx.Client, access_token: str) -> tuple[str, str]:
@@ -194,19 +219,19 @@ def _fetch_channel_info(client: httpx.Client, access_token: str) -> tuple[str, s
     return "", ""
 
 
-def disconnect() -> Dict[str, Any]:
+def disconnect(user_key: Optional[str] = None) -> Dict[str, Any]:
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         data.pop("tokens", None)
         data.pop("channel_id", None)
         data.pop("channel_title", None)
-        _write_store(data)
-    return status()
+        _write_store(data, user_key)
+    return status(user_key=user_key)
 
 
-def _valid_access_token(client: httpx.Client) -> str:
+def _valid_access_token(client: httpx.Client, user_key: Optional[str] = None) -> str:
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         cid, csec = _client_creds(data)
         tokens = dict(data.get("tokens") or {})
 
@@ -238,12 +263,12 @@ def _valid_access_token(client: httpx.Client) -> str:
     new_token = tok.get("access_token") or ""
     expires_in = int(tok.get("expires_in") or 3600)
     with _LOCK:
-        data = _read_store()
+        data = _read_store(user_key)
         cur = dict(data.get("tokens") or {})
         cur["access_token"] = new_token
         cur["expires_at"] = time.time() + max(60, expires_in - 60)
         data["tokens"] = cur
-        _write_store(data)
+        _write_store(data, user_key)
     return new_token
 
 
@@ -340,6 +365,7 @@ def upload_video(
     video_filename: Optional[str] = None,
     thumbnail_bytes: Optional[bytes] = None,
     thumbnail_mime: Optional[str] = None,
+    user_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Upload a clip directly to YouTube as ``private`` via resumable upload."""
     if not os.path.exists(file_path):
@@ -378,7 +404,7 @@ def upload_video(
     }
 
     with httpx.Client(timeout=httpx.Timeout(120.0, connect=30.0)) as client:
-        access_token = _valid_access_token(client)
+        access_token = _valid_access_token(client, user_key=user_key)
         init_headers = {
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json; charset=UTF-8",

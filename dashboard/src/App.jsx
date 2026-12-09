@@ -463,10 +463,11 @@ function App() {
   const [falSaved, setFalSaved] = useState(false);
 
   // Direct YouTube OAuth state (self-host BYOK companion to Upload-Post)
-  const [youtubeStatus, setYoutubeStatus] = useState({ configured: false, connected: false, channel_title: '', client_id: '', has_client_secret: false });
+  const [youtubeStatus, setYoutubeStatus] = useState({ configured: false, env_configured: false, cf_email: '', connected: false, channel_title: '', client_id: '', has_client_secret: false });
   const [ytClientId, setYtClientId] = useState('');
   const [ytClientSecret, setYtClientSecret] = useState('');
   const [ytSaving, setYtSaving] = useState(false);
+  const [ytCustomCreds, setYtCustomCreds] = useState(false);
   const [ytFeedback, setYtFeedback] = useState(null);
 
   // Sync state for original video playback
@@ -2329,67 +2330,104 @@ function App() {
                     </div>
                     <h2 className="text-base font-medium text-ink lowercase">YouTube Direct (Private)</h2>
                   </div>
-                  {youtubeStatus.connected ? (
-                    <span className="badge-ok">Connected · {youtubeStatus.channel_title || 'YouTube'}</span>
-                  ) : (
-                    <span className="readout">Unlimited · Private drafts</span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {youtubeStatus.cf_email && (
+                      <span className="readout" title="Isolated session via Cloudflare Access">
+                        {youtubeStatus.cf_email}
+                      </span>
+                    )}
+                    {youtubeStatus.connected ? (
+                      <span className="badge-ok">Connected · {youtubeStatus.channel_title || 'YouTube'}</span>
+                    ) : (
+                      <span className="readout">Unlimited · Private drafts</span>
+                    )}
+                  </div>
                 </div>
                 <p className="text-xs text-muted mb-5 leading-relaxed">
-                  Push Shorts straight to your YouTube channel via your own Google OAuth app (~6 uploads/day free quota,
-                  no Upload-Post limit). Unverified personal Google OAuth apps upload as <strong>Private</strong> — open YouTube Studio afterwards to schedule or publish.
+                  Push Shorts straight to your YouTube channel via Google OAuth (~6 uploads/day free quota,
+                  no Upload-Post limit). Unverified Google OAuth apps upload as <strong>Private</strong> — open YouTube Studio afterwards to schedule or publish.
                 </p>
 
                 <div className="space-y-4">
-                  <div className="p-3 rounded-input bg-paper border border-rule text-xs space-y-1.5">
-                    <div className="text-ink2 font-medium">Authorized Redirect URI (paste into Google Cloud Console)</div>
-                    <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-muted">
-                      <span className="truncate">{`${window.location.origin}/api/youtube/auth/callback`}</span>
+                  {youtubeStatus.env_configured && !ytCustomCreds ? (
+                    <div className="p-3 rounded-input bg-paper border border-rule text-xs flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-ink2">
+                        Host Google OAuth app is ready — click <strong>Connect YouTube</strong> below to link your own channel.
+                      </span>
                       <button
                         type="button"
-                        onClick={() => navigator.clipboard.writeText(`${window.location.origin}/api/youtube/auth/callback`)}
-                        className="text-muted hover:text-ink shrink-0"
-                        title="Copy redirect URI"
+                        onClick={() => setYtCustomCreds(true)}
+                        className="text-muted hover:text-ink underline shrink-0"
                       >
-                        <Copy size={13} />
+                        Use custom OAuth credentials
                       </button>
                     </div>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="p-3 rounded-input bg-paper border border-rule text-xs space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-ink2 font-medium">Authorized Redirect URI (paste into Google Cloud Console)</span>
+                          {youtubeStatus.env_configured && (
+                            <button
+                              type="button"
+                              onClick={() => setYtCustomCreds(false)}
+                              className="text-muted hover:text-ink underline shrink-0"
+                            >
+                              Use host OAuth app
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-muted">
+                          <span className="truncate">{`${window.location.origin}/api/youtube/auth/callback`}</span>
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(`${window.location.origin}/api/youtube/auth/callback`)}
+                            className="text-muted hover:text-ink shrink-0"
+                            title="Copy redirect URI"
+                          >
+                            <Copy size={13} />
+                          </button>
+                        </div>
+                      </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs text-muted mb-1">Google OAuth Client ID</label>
-                      <input
-                        type="text"
-                        value={ytClientId}
-                        onChange={(e) => setYtClientId(e.target.value)}
-                        className="input-field"
-                        placeholder="...apps.googleusercontent.com"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-muted mb-1">
-                        Google OAuth Client Secret {youtubeStatus.has_client_secret && !ytClientSecret ? '(saved)' : ''}
-                      </label>
-                      <input
-                        type="password"
-                        value={ytClientSecret}
-                        onChange={(e) => setYtClientSecret(e.target.value)}
-                        className="input-field"
-                        placeholder={youtubeStatus.has_client_secret ? '••••••••••••' : 'GOCSPX-...'}
-                      />
-                    </div>
-                  </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs text-muted mb-1">Google OAuth Client ID</label>
+                          <input
+                            type="text"
+                            value={ytClientId}
+                            onChange={(e) => setYtClientId(e.target.value)}
+                            className="input-field"
+                            placeholder="...apps.googleusercontent.com"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-muted mb-1">
+                            Google OAuth Client Secret {youtubeStatus.has_client_secret && !ytClientSecret ? '(saved)' : ''}
+                          </label>
+                          <input
+                            type="password"
+                            value={ytClientSecret}
+                            onChange={(e) => setYtClientSecret(e.target.value)}
+                            className="input-field"
+                            placeholder={youtubeStatus.has_client_secret ? '••••••••••••' : 'GOCSPX-...'}
+                          />
+                        </div>
+                      </div>
+                    </>
+                  )}
 
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={handleSaveYoutubeConfig}
-                      disabled={ytSaving}
-                      className="btn-quiet py-2 px-4 text-sm"
-                    >
-                      {ytSaving ? 'Saving…' : 'Save OAuth Credentials'}
-                    </button>
+                    {(!youtubeStatus.env_configured || ytCustomCreds) && (
+                      <button
+                        type="button"
+                        onClick={handleSaveYoutubeConfig}
+                        disabled={ytSaving}
+                        className="btn-quiet py-2 px-4 text-sm"
+                      >
+                        {ytSaving ? 'Saving…' : 'Save OAuth Credentials'}
+                      </button>
+                    )}
                     {youtubeStatus.configured && (
                       <button
                         type="button"
